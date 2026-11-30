@@ -1,0 +1,59 @@
+# The roles of a neorc manager: what each may do, and the groups of the
+# identity provider or the callers that hold each. See docs/specs/roles.md.
+
+# The roles of people come from the groups of the identity provider, here
+# the Keycloak of examples/identity-provider. A person of no group holds no
+# role. `default_role = "user"` would give `user` to every person signed in.
+
+[roles.user]
+groups = ["neorc-users"]
+permissions = [
+    "neorc/flows:read",
+    "neorc/runs:start",
+    "neorc/runs:read",
+    "neorc/runs:cancel",
+    "neorc/events:read",
+    "neorc/queues:read",
+    "neorc/tasks:complete",
+]
+
+# Reads what `user` reads, and changes nothing.
+[roles.reader]
+groups = ["neorc-readers"]
+permissions = [
+    "neorc/flows:read",
+    "neorc/runs:read",
+    "neorc/events:read",
+    "neorc/queues:read",
+]
+
+[roles.ci]
+permissions = ["neorc/flows:upload", "neorc/queues:declare"]
+applications = ["ci"]
+
+[roles.scheduler]
+permissions = [
+    "neorc/flows:read",
+    "neorc/runs:read",
+    "neorc/runs:schedule",
+    "neorc/events:read",
+]
+applications = ["scheduler"]
+
+# A worker of one queue: the queue is in the permission.
+[roles.worker-default]
+permissions = ["neorc/queues/default:work"]
+applications = ["worker"]
+
+[roles.worker-scoring]
+permissions = ["neorc/queues/scoring:work"]
+applications = ["scoring-worker"]
+
+# A responder of one queue, such as an inbox that people answer in.
+[roles.responder-editors]
+permissions = ["neorc/queues/editors:respond"]
+applications = ["inbox"]
+
+[roles.external-trigger]
+permissions = ["neorc/runs:start"]
+applications = ["starter"]
