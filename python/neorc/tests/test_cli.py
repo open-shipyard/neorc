@@ -316,14 +316,12 @@ def test_run_passes_its_arguments_to_run_local(
     )
 
     assert exit_code == 0
-    assert calls == [
-        (
-            tmp_path / "elsewhere",
-            "f",
-            {"n": 1},
-            {"code_location": tmp_path, "timeout": 3.0},
-        )
-    ]
+    ((flows_dir, flow, inputs, kwargs),) = calls
+    assert (flows_dir, flow, inputs) == (tmp_path / "elsewhere", "f", {"n": 1})
+    # Handler threads carry a name of this run's own, to tell them busy at exit.
+    threads = kwargs.pop("thread_name_prefix")
+    assert threads.startswith(_cli._HANDLER_THREADS + "-")
+    assert kwargs == {"code_location": tmp_path, "timeout": 3.0}
     assert capsys.readouterr().out == '{"when": {"$datetime": "x"}}\n'
 
 
@@ -609,6 +607,9 @@ class _FakeLoop:
     def stop(self) -> None:
         return None
 
+    def close(self) -> None:
+        return None
+
     async def run(self) -> None:
         return None
 
@@ -664,6 +665,8 @@ def test_worker_start_with_a_code_location_serves_a_queue_of_flows(
             "3",
             "--lease-seconds",
             "9",
+            "--concurrency",
+            "4",
         ]
     )
 
@@ -676,6 +679,7 @@ def test_worker_start_with_a_code_location_serves_a_queue_of_flows(
         "code_location": _EXAMPLES / "hello",
         "poll_timeout": 3.0,
         "lease_seconds": 9.0,
+        "concurrency": 4,
     }
     assert fake_loops.prepared == 1
 
@@ -779,3 +783,14 @@ def test_the_parser_covers_every_service() -> None:
     assert scheduler.handler is _cli.scheduler_start_command
     assert worker.queue == "default"
     assert worker.code_location == Path("here")
+    assert worker.concurrency == 1
+
+
+@pytest.mark.parametrize("count", ["0", "-2", "two"])
+def test_a_worker_runs_at_least_one_task_at_a_time(count: str) -> None:
+    parser = _cli.build_parser()
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["worker", "start", "--code-location", "here", "--concurrency", count]
+        )
