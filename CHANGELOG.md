@@ -20,6 +20,17 @@ one version, cut from a single tag on `main`.
   another kind is refused with a 409, `QueueKindError`: its operator changes a
   kind. `ManagerClient.declare_queue` and `Manager.add_queue` do the same.
 - `neorc`: the HTTP clients send every write as JSON, as oneberth asks.
+- `neorc-core`, `neorc`: a worker runs up to `concurrency` tasks at once, 1 by
+  default. `neorc worker start --concurrency N` sets it, and
+  `Worker(concurrency=...)` does the same in code. Function handlers run in a
+  thread pool of the worker's own, with a thread for each slot, apart from the
+  event loop's default executor: busy handlers no longer hold up the DNS
+  lookups of a heartbeat. `Worker.close` lets those threads go. The worker
+  polls only while it has a free slot, and a stop lets every task in hand
+  finish. A refused secret on a task in hand cancels them all; any other error
+  that ends the worker, such as a refused poll, lets them finish and report
+  first. A failed claim or report delays the next poll by a second. See
+  [workers-and-manager.md](docs/specs/workers-and-manager.md#concurrency).
 
 ### Changed
 

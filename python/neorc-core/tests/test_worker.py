@@ -4,21 +4,27 @@
 """The worker for flows: startup checks, running handlers, reporting."""
 
 import asyncio
+import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import dedent
 
 import pytest
 
 from neorc_core import (
+    TERMINAL_STATUSES,
     HandlerError,
     Manager,
+    ManagerUnavailableError,
+    PermissionDeniedError,
     QueueKind,
     RunStatus,
     TaskStatus,
     Worker,
 )
-from neorc_core._runs import Task
+from neorc_core._runs import Task, TaskDelivery
+from neorc_core._task import TaskId
 from neorc_core._values import MAX_PAYLOAD_BYTES, MAX_VALUE_DEPTH, JsonValue
 from neorc_core._worker import MAX_ERROR_LENGTH
 from neorc_core.flows import Address, Outcome
@@ -80,12 +86,15 @@ async def task_at(flows: Manager, run_id: uuid.UUID, address: Address) -> Task:
     return task
 
 
-def worker(flows: Manager, tmp_path: Path, **kwargs: float) -> Worker:
+def worker(
+    flows: Manager, tmp_path: Path, *, concurrency: int = 1, **kwargs: float
+) -> Worker:
     return Worker(
         DirectQueueClient(flows),
         code_location=tmp_path,
         poll_timeout=kwargs.get("poll_timeout", 0.1),
         lease_seconds=kwargs.get("lease_seconds", 5),
+        concurrency=concurrency,
     )
 
 
@@ -509,3 +518,293 @@ async def test_a_module_that_fails_to_import_is_reported_with_the_rest(
     a, b = raised.value.problems
     assert a.startswith(f"a: cannot import {broken!r}")
     assert b.startswith(f"b: cannot import {failing!r}") and "no config" in b
+
+
+PEAK_HANDLERS = """
+import threading
+import time
+
+lock = threading.Lock()
+now = 0
+peak = 0
+
+def work():
+    global now, peak
+    with lock:
+        now += 1
+        peak = max(peak, now)
+    time.sleep(0.3)
+    with lock:
+        now -= 1
+    return peak
+"""
+"""A handler whose result is the most tasks that ran at once up to its end."""
+
+
+async def finished(flows: Manager, run_ids: list[uuid.UUID]) -> list[Task]:
+    """The ``work`` task of each run, once every one of them has finished."""
+    async with asyncio.timeout(10):
+        while True:
+            tasks = [await task_at(flows, r, Address("work")) for r in run_ids]
+            if all(t.status in TERMINAL_STATUSES for t in tasks):
+                return tasks
+            await asyncio.sleep(0.02)
+
+
+async def test_a_worker_runs_up_to_its_concurrency_of_tasks_at_once(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(tmp_path, PEAK_HANDLERS)
+    content = flow({"handler": f"{module}:work"})
+    run_ids = [await published(flows, content, {}) for _ in range(5)]
+    running = worker(flows, tmp_path, concurrency=2)
+    serving = asyncio.create_task(running.run())
+
+    tasks = await finished(flows, run_ids)
+    running.stop()
+    await asyncio.wait_for(serving, timeout=5)
+
+    assert all(t.status is TaskStatus.SUCCEEDED for t in tasks)
+    assert max(int(str(t.result)) for t in tasks) == 2
+
+
+async def test_a_worker_runs_one_task_at_a_time_by_default(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(tmp_path, PEAK_HANDLERS)
+    content = flow({"handler": f"{module}:work"})
+    run_ids = [await published(flows, content, {}) for _ in range(3)]
+    running = worker(flows, tmp_path)
+    serving = asyncio.create_task(running.run())
+
+    tasks = await finished(flows, run_ids)
+    running.stop()
+    await asyncio.wait_for(serving, timeout=5)
+
+    assert running.concurrency == 1
+    assert [t.result for t in tasks] == [1, 1, 1]
+
+
+async def test_a_full_worker_leaves_the_next_task_to_others(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(
+        tmp_path,
+        """
+        import time
+
+        def work():
+            time.sleep(0.4)
+        """,
+    )
+    content = flow({"handler": f"{module}:work"})
+    for _ in range(3):
+        await published(flows, content, {})
+    running = worker(flows, tmp_path, concurrency=2)
+    serving = asyncio.create_task(running.run())
+    await asyncio.sleep(0.2)
+
+    taken = await DirectQueueClient(flows).receive_task("default", timeout=0)
+    running.stop()
+    await asyncio.wait_for(serving, timeout=5)
+
+    assert taken is not None
+
+
+async def test_stopping_a_worker_lets_every_task_in_hand_finish(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(tmp_path, PEAK_HANDLERS)
+    content = flow({"handler": f"{module}:work"})
+    run_ids = [await published(flows, content, {}) for _ in range(2)]
+    running = worker(flows, tmp_path, concurrency=3)
+    serving = asyncio.create_task(running.run())
+    await asyncio.sleep(0.1)
+
+    running.stop()
+    await asyncio.wait_for(serving, timeout=5)
+
+    tasks = [await task_at(flows, r, Address("work")) for r in run_ids]
+    assert all(t.status is TaskStatus.SUCCEEDED for t in tasks)
+
+
+def test_a_worker_runs_at_least_one_task_at_a_time(tmp_path: Path) -> None:
+    flows = Manager(
+        MemoryStore(), tasks=MemoryTaskNotifier(), events=MemoryTaskNotifier()
+    )
+
+    with pytest.raises(ValueError, match="at least 1"):
+        worker(flows, tmp_path, concurrency=0)
+
+
+async def test_busy_handlers_leave_the_default_executor_to_asyncio(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(
+        tmp_path,
+        """
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def work():
+            started.set()
+            release.wait(5)
+        """,
+    )
+    run_id = await published(flows, flow({"handler": f"{module}:work"}), {})
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    running = worker(flows, tmp_path)
+    serving = asyncio.create_task(running.run())
+    async with asyncio.timeout(5):
+        while module not in sys.modules or not sys.modules[module].started.is_set():
+            await asyncio.sleep(0.02)
+
+    # asyncio resolves host names in its default executor, as the HTTP client
+    # does before a heartbeat opens a connection.
+    resolved = await asyncio.wait_for(loop.getaddrinfo("localhost", 80), 1)
+    sys.modules[module].release.set()
+    (task,) = await finished(flows, [run_id])
+    running.stop()
+    await asyncio.wait_for(serving, timeout=5)
+    running.close()
+
+    assert resolved
+    assert task.status is TaskStatus.SUCCEEDED
+
+
+async def test_a_worker_has_a_thread_for_each_slot(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(tmp_path, PEAK_HANDLERS)
+    content = flow({"handler": f"{module}:work"})
+    run_ids = [await published(flows, content, {}) for _ in range(3)]
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    running = worker(flows, tmp_path, concurrency=3)
+    serving = asyncio.create_task(running.run())
+
+    tasks = await finished(flows, run_ids)
+    running.stop()
+    await asyncio.wait_for(serving, timeout=5)
+    running.close()
+
+    assert max(int(str(t.result)) for t in tasks) == 3
+
+
+class RefusingSecondPoll(DirectQueueClient):
+    """Hands out the first task, then refuses every poll: the queue became external."""
+
+    def __init__(self, manager: Manager) -> None:
+        super().__init__(manager)
+        self.polls = 0
+
+    async def receive_task(
+        self, queue: str, *, timeout: float, lease_seconds: float = 30
+    ) -> TaskDelivery | None:
+        self.polls += 1
+        if self.polls > 1:
+            raise PermissionDeniedError(f"queue {queue!r} is external")
+        return await super().receive_task(
+            queue, timeout=timeout, lease_seconds=lease_seconds
+        )
+
+
+async def test_a_refused_poll_lets_the_tasks_in_hand_finish(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(tmp_path, PEAK_HANDLERS)
+    run_id = await published(flows, flow({"handler": f"{module}:work"}), {})
+    running = Worker(
+        RefusingSecondPoll(flows),
+        code_location=tmp_path,
+        poll_timeout=0.1,
+        concurrency=2,
+    )
+
+    with pytest.raises(PermissionDeniedError):
+        await asyncio.wait_for(running.run(), timeout=5)
+    running.close()
+
+    task = await task_at(flows, run_id, Address("work"))
+    assert task.status is TaskStatus.SUCCEEDED
+
+
+class BrokenFirstReport(DirectQueueClient):
+    """Fails the first report with an error no client should raise."""
+
+    def __init__(self, manager: Manager) -> None:
+        super().__init__(manager)
+        self.reports = 0
+
+    async def report_finished(
+        self, task_id: TaskId, *, result: JsonValue = None, error: str | None = None
+    ) -> None:
+        self.reports += 1
+        if self.reports == 1:
+            raise RuntimeError("a bug in the client")
+        await super().report_finished(task_id, result=result, error=error)
+
+
+async def test_an_unexpected_error_from_one_task_lets_the_others_finish(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(
+        tmp_path,
+        """
+        import itertools
+        import time
+
+        calls = itertools.count()
+
+        def work():
+            time.sleep(0.1 if next(calls) == 0 else 0.5)
+        """,
+    )
+    content = flow({"handler": f"{module}:work"})
+    run_ids = [await published(flows, content, {}) for _ in range(2)]
+    running = Worker(
+        BrokenFirstReport(flows),
+        code_location=tmp_path,
+        poll_timeout=0.1,
+        concurrency=2,
+    )
+
+    with pytest.raises(RuntimeError, match="a bug in the client"):
+        await asyncio.wait_for(running.run(), timeout=5)
+    running.close()
+
+    statuses = [(await task_at(flows, r, Address("work"))).status for r in run_ids]
+    assert sorted(statuses) == sorted([TaskStatus.RUNNING, TaskStatus.SUCCEEDED])
+
+
+class FailingClaims(DirectQueueClient):
+    """Hands out tasks, and fails every claim, as a proxy answering 5xx would."""
+
+    def __init__(self, manager: Manager) -> None:
+        super().__init__(manager)
+        self.claims = 0
+
+    async def claim_task(self, task_id: TaskId) -> None:
+        self.claims += 1
+        raise ManagerUnavailableError("502 from the proxy")
+
+
+async def test_a_failed_claim_waits_before_the_next_poll(
+    flows: Manager, tmp_path: Path
+) -> None:
+    module = handlers(tmp_path, "def work():\n    pass\n")
+    content = flow({"handler": f"{module}:work"})
+    for _ in range(5):
+        await published(flows, content, {})
+    client = FailingClaims(flows)
+    running = Worker(client, code_location=tmp_path, poll_timeout=0.1)
+    serving = asyncio.create_task(running.run())
+
+    await asyncio.sleep(0.5)
+    running.stop()
+    await asyncio.wait_for(serving, timeout=5)
+    running.close()
+
+    assert client.claims == 1
