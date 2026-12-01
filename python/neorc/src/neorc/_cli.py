@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from neorc_core import (
+    DEFAULT_CONCURRENCY,
     AccessError,
     FlowDefinitionError,
     HandlerError,
@@ -180,6 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     worker_start.add_argument("--poll-timeout", type=float, default=30.0)
     worker_start.add_argument("--lease-seconds", type=float, default=60.0)
+    worker_start.add_argument(
+        "--concurrency",
+        type=_at_least_one,
+        default=DEFAULT_CONCURRENCY,
+        help="how many tasks to run at once (default: %(default)s)",
+    )
     worker_start.set_defaults(handler=worker_start_command)
 
     run = commands.add_parser(
@@ -208,6 +215,17 @@ def build_parser() -> argparse.ArgumentParser:
     run.set_defaults(handler=run_command)
 
     return parser
+
+
+def _at_least_one(text: str) -> int:
+    """A count of 1 or more, as an option takes it."""
+    try:
+        count = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if count < 1:
+        raise argparse.ArgumentTypeError(f"{count} is less than 1")
+    return count
 
 
 def _manager_address_option(parser: argparse.ArgumentParser) -> None:
@@ -267,7 +285,9 @@ def run_command(args: argparse.Namespace) -> int:
 
     # A loop and thread pool of our own: however the run ends, a plain handler
     # still running in a thread must not hold the command, as asyncio.run would.
-    threads = f"{_HANDLER_THREADS}-{uuid.uuid4().hex[:8]}"  # this run's only
+    # The workers' handler threads and the loop's default executor, where an
+    # async handler's to_thread runs, share a name that is this run's only.
+    threads = f"{_HANDLER_THREADS}-{uuid.uuid4().hex[:8]}"
     executor = ThreadPoolExecutor(thread_name_prefix=threads)
     loop = asyncio.new_event_loop()
     loop.set_default_executor(executor)
@@ -279,6 +299,7 @@ def run_command(args: argparse.Namespace) -> int:
                 inputs,
                 code_location=args.directory,
                 timeout=args.timeout,
+                thread_name_prefix=threads,
             )
         )
     except TimeoutError:  # before OSError, which it is a kind of
@@ -614,6 +635,7 @@ def _serve_queue(args: argparse.Namespace, address: str) -> int:
                 code_location=args.code_location,
                 poll_timeout=args.poll_timeout,
                 lease_seconds=args.lease_seconds,
+                concurrency=args.concurrency,
             )
             stopping = asyncio.Event()
 
@@ -623,6 +645,7 @@ def _serve_queue(args: argparse.Namespace, address: str) -> int:
 
             _stop_on_signals(stop)
             if not await _prepared(worker, args, stopping):
+                worker.close()
                 return 0
             try:
                 await worker.run()
@@ -635,6 +658,8 @@ def _serve_queue(args: argparse.Namespace, address: str) -> int:
                 # worker takes the task and runs it too.
                 _exit_now(1)
                 return 1
+            finally:
+                worker.close()
         return 0
 
     return asyncio.run(serve())
