@@ -125,8 +125,18 @@ class ManagerClient(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def start_run(self, flow: str, inputs: Mapping[str, JsonValue]) -> Run:
-        """Start a run of a flow's latest version."""
+    async def start_run(
+        self,
+        flow: str,
+        inputs: Mapping[str, JsonValue],
+        *,
+        tags: Sequence[str] = (),
+    ) -> Run:
+        """Start a run of a flow's latest version, with ``tags`` as its labels.
+
+        ``InvalidValueError`` for what is not a tag, for too many of them, and
+        for a text in place of a list of tags: nothing is sent then.
+        """
         raise NotImplementedError
 
     @abstractmethod
