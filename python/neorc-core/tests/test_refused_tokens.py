@@ -29,6 +29,7 @@ from neorc_core import (
     Scheduler,
     TaskStatus,
     Worker,
+    _worker,
 )
 from neorc_core._runs import Task, TaskDelivery
 from neorc_core._task import TaskId
@@ -250,3 +251,124 @@ async def test_a_refused_heartbeat_ends_a_executable_before_the_worker_stops(
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     assert client.reports == []
+
+
+class RefusingOneHeartbeat(RefusingHeartbeat):
+    """Refuses the token on the heartbeat of the first task it hands out."""
+
+    def __init__(self, manager: Manager, refusal: AccessError) -> None:
+        super().__init__(manager, refusal)
+        self.refused: TaskId | None = None
+
+    async def extend_lease(
+        self, task_id: TaskId, *, lease_seconds: float = DEFAULT_LEASE_SECONDS
+    ) -> datetime:
+        if self.refused in (None, task_id):
+            self.refused = task_id
+            raise self.refusal
+        return await DirectQueueClient.extend_lease(
+            self, task_id, lease_seconds=lease_seconds
+        )
+
+
+async def test_a_refused_heartbeat_cancels_every_task_the_worker_runs(
+    flows: Manager, tmp_path: Path, refusal: AccessError
+) -> None:
+    module = f"handlers_{uuid.uuid4().hex}"
+    (tmp_path / f"{module}.py").write_text(
+        dedent(
+            """
+            import asyncio
+
+            cancelled = []
+
+            async def work():
+                try:
+                    await asyncio.sleep(30)
+                except asyncio.CancelledError:
+                    cancelled.append(True)
+                    raise
+            """
+        )
+    )
+    await flows.upload_flows(
+        [
+            {
+                "name": "f",
+                "version": "1.0.0",
+                "steps": {"work": {"handler": f"{module}:work"}},
+            }
+        ]
+    )
+    for _ in range(2):
+        run = await flows.start_run("f", {})
+        await flows.publish_task(run.id, Address("work"))
+    client = RefusingOneHeartbeat(flows, refusal)
+    worker = Worker(
+        client,
+        code_location=tmp_path,
+        poll_timeout=0.1,
+        lease_seconds=0.9,
+        concurrency=2,
+    )
+
+    with pytest.raises(type(refusal)):
+        await asyncio.wait_for(worker.run(), timeout=5)
+
+    assert sys.modules[module].cancelled == [True, True]
+    assert client.reports == []
+
+
+async def test_a_refused_heartbeat_cancels_its_handler_once(
+    flows: Manager,
+    tmp_path: Path,
+    refusal: AccessError,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_worker, "CANCEL_SECONDS", 0.2)
+    module = f"handlers_{uuid.uuid4().hex}"
+    (tmp_path / f"{module}.py").write_text(
+        dedent(
+            """
+            import asyncio
+
+            cancelled = []
+            ended = asyncio.Event()
+
+            async def work():
+                loop = asyncio.get_running_loop()
+                until = loop.time() + 1
+                while loop.time() < until:
+                    try:
+                        await asyncio.sleep(until - loop.time())
+                    except asyncio.CancelledError:
+                        cancelled.append(True)  # slow to end, as an executable may be
+                ended.set()
+            """
+        )
+    )
+    await flows.upload_flows(
+        [
+            {
+                "name": "f",
+                "version": "1.0.0",
+                "steps": {"work": {"handler": f"{module}:work"}},
+            }
+        ]
+    )
+    run = await flows.start_run("f", {})
+    await flows.publish_task(run.id, Address("work"))
+    client = RefusingHeartbeat(flows, refusal)
+    worker = Worker(client, code_location=tmp_path, poll_timeout=0.1, lease_seconds=0.3)
+
+    begun = time.monotonic()
+    with pytest.raises(type(refusal)):
+        await asyncio.wait_for(worker.run(), timeout=5)
+    took = time.monotonic() - begun
+    handler = sys.modules[module]
+    await asyncio.wait_for(handler.ended.wait(), timeout=5)
+
+    # The heartbeat a third into the lease is refused; the handler then has
+    # one CANCEL_SECONDS to end, and is cancelled once.
+    assert handler.cancelled == [True]
+    assert took < 0.1 + 2 * 0.2
