@@ -14,12 +14,18 @@ import pytest
 
 from neorc_core import _values
 from neorc_core._planner import (
+    MAX_BRANCHES,
+    TOP_LEVEL_LIMIT,
     Action,
+    BranchLimit,
     FailRun,
     PublishTask,
     StartSubRun,
     SucceedRun,
+    branch_problem,
     plan,
+    sub_run_counts,
+    sub_run_limit,
 )
 from neorc_core._values import JsonValue
 from neorc_core.flows import (
@@ -409,6 +415,543 @@ def test_a_range_fan_out_needs_nothing_to_start() -> None:
     )
 
     assert published(plan(fan, state({}))) == ["each[1].one", "each[2].one"]
+
+
+NESTED = load_flow_yaml(
+    dedent(
+        """\
+        name: nested
+        version: 1.0.0
+        inputs: {a: "list[number]", b: "list[number]"}
+        steps:
+          outer:
+            fan_out: {over: inputs.a}
+            steps:
+              inner:
+                fan_out: {over: inputs.b}
+                steps:
+                  work: {handler: m:work, params: {x: neorc.item}}
+        """
+    )
+)
+
+
+def nested(a: int, b: int) -> RunState:
+    return RunState({"a": list(range(a)), "b": list(range(b))}, {})
+
+
+@pytest.mark.parametrize(("a", "b"), [(32, 32), (1, 1024), (1024, 1)])
+def test_nested_fan_outs_over_list_inputs_plan_max_branches_in_all(
+    a: int, b: int
+) -> None:
+    """32 outer branches and 32 inner ones in each: 32 * 32 = 1024."""
+    actions = plan(NESTED, nested(a, b))
+
+    assert len(published(actions)) == a * b
+
+
+@pytest.mark.parametrize(("a", "b"), [(32, 33), (2, 513), (1024, 1024), (1025, 0)])
+def test_nested_fan_outs_past_max_branches_fail_the_run(a: int, b: int) -> None:
+    """Each list holds 1024 items at most, but nesting multiplies them."""
+    (action,) = plan(NESTED, nested(a, b))
+
+    assert isinstance(action, FailRun)
+    assert f"past the {MAX_BRANCHES} it may plan over its list inputs" in (
+        action.reason
+    )
+    assert branch_problem(NESTED, nested(a, b).inputs) == action.reason
+
+
+def test_the_reason_names_the_nested_fan_outs_and_their_widths() -> None:
+    assert branch_problem(NESTED, nested(32, 33).inputs) == (
+        "outer > inner: 32 x 33 = 1056 nested fan-out branches, "
+        f"past the {MAX_BRANCHES} it may plan over its list inputs"
+    )
+
+
+def test_max_branches_bounds_what_a_run_plans_over_its_list_inputs() -> None:
+    (action,) = plan(NESTED, nested(2, 2), limit=BranchLimit(3))
+
+    assert isinstance(action, FailRun)
+    assert "past the 3 it may plan" in action.reason
+    assert len(published(plan(NESTED, nested(2, 2), limit=BranchLimit(4)))) == 4
+
+
+SIDE_BY_SIDE = load_flow_yaml(
+    dedent(
+        """\
+        name: side_by_side
+        version: 1.0.0
+        inputs: {orders: "list[dict]", customers: "list[dict]"}
+        steps:
+          check:
+            fan_out: {over: inputs.orders}
+            steps:
+              one: {handler: m:check, params: {order: neorc.item}}
+          ship:
+            fan_out: {over: inputs.orders}
+            steps:
+              two: {handler: m:ship, params: {order: neorc.item, after: tasks.one}}
+          greet:
+            fan_out: {over: inputs.customers}
+            steps:
+              three: {handler: m:greet, params: {customer: neorc.item}}
+          again:
+            loop: {max_cycles: 3, exit_condition: done}
+            steps:
+              each:
+                fan_out: {over: inputs.orders}
+                steps:
+                  four: {handler: m:four, params: {order: neorc.item}}
+              done: {handler: m:done, params: {after: tasks.four}}
+        """
+    )
+)
+
+
+def test_fan_outs_side_by_side_each_take_a_whole_list() -> None:
+    """One after another, side by side or in loop iterations: none multiplies.
+
+    Two fan-outs over the same 1024 orders, one waiting on the other, one over
+    1024 customers beside them and one in each iteration of a loop.
+    """
+    full: list[JsonValue] = [{"id": i} for i in range(MAX_BRANCHES)]
+    inputs: dict[str, JsonValue] = {"orders": full, "customers": full}
+
+    assert branch_problem(SIDE_BY_SIDE, inputs) is None
+    actions = plan(SIDE_BY_SIDE, RunState(inputs, {}))
+    assert len(published(actions)) == 3 * MAX_BRANCHES
+
+
+def test_a_fan_out_inside_a_full_list_fan_out_multiplies_it_by_its_width() -> None:
+    """A range of 1 inside a fan-out over 1024 items plans 1024 branches."""
+    fan = load_flow_yaml(
+        dedent(
+            """\
+            name: within_one
+            version: 1.0.0
+            inputs: {a: "list[number]"}
+            steps:
+              outer:
+                fan_out: {over: inputs.a}
+                steps:
+                  inner:
+                    fan_out: {range: 1}
+                    steps:
+                      work: {handler: m:work}
+            """
+        )
+    )
+    inputs: dict[str, JsonValue] = {"a": list(range(MAX_BRANCHES))}
+
+    assert branch_problem(fan, inputs) is None
+    assert len(published(plan(fan, RunState(inputs, {})))) == MAX_BRANCHES
+
+
+SWITCHED = load_flow_yaml(
+    dedent(
+        """\
+        name: switched
+        version: 1.0.0
+        inputs: {mode: string, a: "list[number]"}
+        steps:
+          which:
+            switch:
+              on: inputs.mode
+              cases:
+                flat:
+                  output: null
+                  steps:
+                    flat_each:
+                      fan_out: {over: inputs.a}
+                      steps:
+                        one: {handler: m:one}
+                deep:
+                  output: null
+                  steps:
+                    deep_each:
+                      fan_out: {over: inputs.a}
+                      steps:
+                        deeper:
+                          fan_out: {range: 2}
+                          steps:
+                            two: {handler: m:two}
+        """
+    )
+)
+
+
+@pytest.mark.parametrize(("mode", "fails"), [("flat", False), ("deep", True)])
+def test_a_switch_on_an_input_counts_the_case_it_names(mode: str, fails: bool) -> None:
+    inputs: dict[str, JsonValue] = {"mode": mode, "a": list(range(600))}
+
+    assert (branch_problem(SWITCHED, inputs) is not None) is fails
+
+
+def test_a_run_with_no_limit_plans_every_branch() -> None:
+    """A sub-flow run none of whose fan-outs counts."""
+    actions = plan(NESTED, nested(40, 40), limit=None)
+
+    assert len(published(actions)) == 40 * 40
+
+
+def test_only_the_lists_a_caller_picked_count() -> None:
+    """A sub-flow run handed ``b`` by its caller: inner counts, outer not.
+
+    ``a`` comes from its parent's tasks, so it multiplies nothing, as a task's
+    output would not.
+    """
+    limit = BranchLimit(MAX_BRANCHES, frozenset({"b"}))
+
+    assert len(published(plan(NESTED, nested(40, 26), limit=limit))) == 40 * 26
+    (action,) = plan(NESTED, nested(1, MAX_BRANCHES + 1), limit=limit)
+    assert isinstance(action, FailRun)
+    assert action.reason.startswith("inner:")
+
+
+def test_every_fan_out_counts_in_a_branch_of_a_callers_list() -> None:
+    fan = flow(
+        """        each:
+          fan_out: {range: 3}
+          steps:
+            one: {handler: m:one}
+        """
+    )
+
+    (action,) = plan(fan, state({}), limit=BranchLimit(2, frozenset(), True))
+    assert isinstance(action, FailRun)
+    assert "past the 2 it may plan" in action.reason
+    assert plan(fan, state({}), limit=BranchLimit(2, frozenset())) != [action]
+
+
+def test_a_sub_flow_runs_task_made_list_is_not_counted() -> None:
+    """In a branch of a caller's list, ``lines`` came from its parent's tasks.
+
+    It counts as one branch, like a task's output in that branch would: 20
+    lines plan with a share of 10, and the range of 3 inside each still counts.
+    """
+    child = load_flow_yaml(
+        dedent(
+            """\
+            name: ship
+            version: 1.0.0
+            inputs: {lines: "list[dict]"}
+            steps:
+              each:
+                fan_out: {over: inputs.lines}
+                steps:
+                  boxes:
+                    fan_out: {range: 3}
+                    steps:
+                      one: {handler: m:one}
+            """
+        )
+    )
+    lines: list[JsonValue] = [{"id": i} for i in range(20)]
+    limit = BranchLimit(10, frozenset(), every_fan_out=True)
+
+    actions = plan(child, RunState({"lines": lines}, {}), limit=limit)
+
+    assert branch_problem(child, {"lines": lines}, limit) is None
+    assert len(published(actions)) == 20 * 3
+    (action,) = plan(
+        child, RunState({"lines": lines}, {}), limit=BranchLimit(2, frozenset(), True)
+    )
+    assert isinstance(action, FailRun)
+    assert action.reason.startswith("boxes: 3 fan-out branches, past the 2")
+
+
+def test_a_sub_flow_in_a_list_fan_out_plans_the_lists_its_parents_tasks_make() -> None:
+    """The same steps as a task's output inside a list fan-out, in a sub-flow.
+
+    Each of the 100 sub-flow runs may plan 1024 // 100 = 10, and plans its 20
+    lines, as the parent would plan them were the steps its own.
+    """
+    parent = load_flow_yaml(
+        dedent(
+            """\
+            name: orders
+            version: 1.0.0
+            inputs: {orders: "list[dict]"}
+            steps:
+              each:
+                fan_out: {over: inputs.orders}
+                steps:
+                  lines: {handler: m:lines, params: {order: neorc.item}}
+                  ship: {flow: ship, params: {lines: tasks.lines}}
+            """
+        )
+    )
+    child = load_flow_yaml(
+        dedent(
+            """\
+            name: ship
+            version: 1.0.0
+            inputs: {lines: "list[dict]"}
+            steps:
+              line:
+                fan_out: {over: inputs.lines}
+                steps:
+                  inner: {flow: pack, params: {line: inputs.lines}}
+            """
+        )
+    )
+    orders: list[JsonValue] = [{"id": i} for i in range(100)]
+    lines: list[JsonValue] = [{"id": i} for i in range(20)]
+
+    limit = sub_run_limit(
+        parent, {"orders": orders}, at("ship", ("each", 7)), TOP_LEVEL_LIMIT
+    )
+    actions = plan(child, RunState({"lines": lines}, {}), limit=limit)
+
+    assert limit == BranchLimit(10, frozenset(), every_fan_out=True)
+    assert len(actions) == 20
+    assert all(isinstance(action, StartSubRun) for action in actions)
+    # Its own sub-flows share the 10 as one branch each, not as 20.
+    inner = sub_run_limit(child, {"lines": lines}, at("inner", ("line", 3)), limit)
+    assert inner == BranchLimit(10, frozenset(), every_fan_out=True)
+
+
+def test_a_range_is_not_held_to_max_branches() -> None:
+    """A fan-out over a range or a task's output plans every branch, as before."""
+    fan = flow(
+        f"""\
+        each:
+          fan_out: {{range: {MAX_BRANCHES + 1}}}
+          steps:
+            one: {{handler: m:one}}
+        """
+    )
+
+    assert len(published(plan(fan, state({})))) == MAX_BRANCHES + 1
+
+
+def test_a_task_output_inside_a_list_fan_out_is_not_counted() -> None:
+    """The flow's own tasks decide its width: no run fails partway for it."""
+    fan = load_flow_yaml(
+        dedent(
+            """\
+            name: lines
+            version: 1.0.0
+            inputs: {orders: "list[dict]"}
+            steps:
+              each:
+                fan_out: {over: inputs.orders}
+                steps:
+                  lines: {handler: m:lines, params: {order: neorc.item}}
+                  line:
+                    fan_out: {over: tasks.lines}
+                    steps:
+                      one: {handler: m:one, params: {line: neorc.item}}
+            """
+        )
+    )
+    orders: list[JsonValue] = [{"id": i} for i in range(100)]
+    done = RunState(
+        {"orders": orders},
+        {at("lines", ("each", i)): ok(list(range(20))) for i in range(1, 101)},
+    )
+
+    assert branch_problem(fan, {"orders": orders}) is None
+    assert len(published(plan(fan, done))) == 100 * 20
+
+
+def test_a_task_output_is_not_held_to_max_branches() -> None:
+    fan = flow(
+        """\
+        items: {handler: m:items}
+        each:
+          fan_out: {over: tasks.items}
+          steps:
+            one: {handler: m:one, params: {x: neorc.item}}
+        """
+    )
+    done = state({at("items"): ok(list(range(MAX_BRANCHES + 1)))})
+
+    assert len(published(plan(fan, done))) == MAX_BRANCHES + 1
+
+
+WITHIN_A_RANGE = load_flow_yaml(
+    dedent(
+        """\
+        name: within
+        version: 1.0.0
+        inputs: {a: "list[number]"}
+        steps:
+          outer:
+            fan_out: {range: 2}
+            steps:
+              inner:
+                fan_out: {over: inputs.a}
+                steps:
+                  deeper:
+                    fan_out: {range: 2}
+                    steps:
+                      work: {handler: m:work}
+        """
+    )
+)
+
+
+@pytest.mark.parametrize(("items", "fails"), [(256, False), (257, True)])
+def test_branches_over_a_list_input_and_inside_it_count(
+    items: int, fails: bool
+) -> None:
+    """Every range nesting with a list input multiplies it, around it or inside.
+
+    2 * 256 * 2 makes 1024; 257 items make 1028.
+    """
+    actions = plan(WITHIN_A_RANGE, RunState({"a": list(range(items))}, {}))
+
+    if fails:
+        (action,) = actions
+        assert isinstance(action, FailRun)
+        assert action.reason.startswith("outer > inner > deeper: 2 x 257 x 2 = ")
+    else:
+        assert len(published(actions)) == 2 * items * 2
+
+
+SPREAD = load_flow_yaml(
+    dedent(
+        """\
+        name: spread
+        version: 1.0.0
+        inputs: {items: "list[number]", words: "list[string]"}
+        steps:
+          made: {handler: m:made}
+          each:
+            fan_out: {range: 4}
+            steps:
+              call: {flow: child, params: {items: inputs.items, made: tasks.made}}
+          over:
+            fan_out: {over: inputs.items}
+            steps:
+              inside: {flow: child, params: {made: tasks.made}}
+          once: {flow: child, params: {made: tasks.made, words: inputs.words}}
+          plain: {flow: child, params: {made: tasks.made}}
+        """
+    )
+)
+SPREAD_INPUTS: dict[str, JsonValue] = {"items": list(range(8)), "words": ["a"]}
+
+
+def test_a_sub_flow_run_handed_a_callers_list_gets_a_share() -> None:
+    """Each of the 4 branches of the range calls it once: a quarter each."""
+    call = at("call", ("each", 2))
+
+    limit = sub_run_limit(SPREAD, SPREAD_INPUTS, call, TOP_LEVEL_LIMIT)
+
+    assert limit == BranchLimit(MAX_BRANCHES // 4, frozenset({"items"}))
+
+
+def test_a_sub_flow_run_in_a_branch_of_a_callers_list_counts_every_fan_out() -> None:
+    inside = at("inside", ("over", 3))
+
+    limit = sub_run_limit(SPREAD, SPREAD_INPUTS, inside, TOP_LEVEL_LIMIT)
+
+    assert limit == BranchLimit(MAX_BRANCHES // 8, frozenset(), every_fan_out=True)
+
+
+def test_a_sub_flow_run_outside_any_fan_out_may_plan_its_parents_whole_limit() -> None:
+    limit = sub_run_limit(SPREAD, SPREAD_INPUTS, at("once"), BranchLimit(100))
+
+    assert limit == BranchLimit(100, frozenset({"words"}))
+
+
+@pytest.mark.parametrize(
+    ("address", "parent"),
+    [
+        (at("plain"), TOP_LEVEL_LIMIT),
+        (at("call", ("each", 1)), BranchLimit(lists=frozenset({"words"}))),
+        (at("call", ("each", 1)), None),
+    ],
+)
+def test_a_sub_flow_run_handed_no_callers_list_has_no_limit(
+    address: Address, parent: BranchLimit | None
+) -> None:
+    """Its list inputs come from its parent's tasks, like a task's output."""
+    assert sub_run_limit(SPREAD, SPREAD_INPUTS, address, parent) is None
+    assert not sub_run_counts(SPREAD, address, parent)
+
+
+@pytest.mark.parametrize(
+    "address", [at("call", ("each", 2)), at("inside", ("over", 3)), at("once")]
+)
+def test_whether_a_sub_flow_run_counts_needs_no_inputs(address: Address) -> None:
+    assert sub_run_counts(SPREAD, address, TOP_LEVEL_LIMIT)
+    assert sub_run_limit(SPREAD, SPREAD_INPUTS, address, TOP_LEVEL_LIMIT) is not None
+
+
+def test_a_callers_list_handed_down_cannot_multiply_its_branches() -> None:
+    """The parent fans out over 40 items and hands them to each branch's child.
+
+    40 + 40 * 40 = 1640 branches, were the child's its own; each child may
+    plan 1024 // 40 = 25, and fails for its 40.
+    """
+    parent = load_flow_yaml(
+        dedent(
+            """\
+            name: parent
+            version: 1.0.0
+            inputs: {items: "list[number]"}
+            steps:
+              each:
+                fan_out: {over: inputs.items}
+                steps:
+                  call: {flow: child, params: {items: inputs.items}}
+            """
+        )
+    )
+    child = load_flow_yaml(
+        dedent(
+            """\
+            name: child
+            version: 1.0.0
+            inputs: {items: "list[number]"}
+            steps:
+              each:
+                fan_out: {over: inputs.items}
+                steps:
+                  work: {handler: m:work, params: {x: neorc.item}}
+            """
+        )
+    )
+    items: list[JsonValue] = list(range(40))
+    parent_state = RunState({"items": items}, {})
+    assert len(plan(parent, parent_state)) == 40
+
+    call = at("call", ("each", 7))
+    limit = sub_run_limit(parent, parent_state.inputs, call, TOP_LEVEL_LIMIT)
+    (action,) = plan(child, RunState({"items": items}, {}), limit=limit)
+
+    assert limit == BranchLimit(25, frozenset({"items"}), every_fan_out=True)
+    assert isinstance(action, FailRun)
+    assert "past the 25 it may plan" in action.reason
+
+
+def test_a_sub_flow_runs_reason_names_its_parent_and_share() -> None:
+    """Even for a sub-flow that declares no list input."""
+    inside = at("inside", ("over", 3))
+    limit = sub_run_limit(
+        SPREAD, SPREAD_INPUTS, inside, TOP_LEVEL_LIMIT, parent_run="r-1"
+    )
+    child = flow(
+        """\
+        each:
+          fan_out: {range: 200}
+          steps:
+            one: {handler: m:one}
+        """
+    )
+
+    (action,) = plan(child, state({}), limit=limit)
+
+    assert isinstance(action, FailRun)
+    assert action.reason == (
+        "each: 200 fan-out branches, past the 128 it may plan: its share of the "
+        f"{MAX_BRANCHES} its parent run r-1 may plan, as over[3].inside inside 8 "
+        "fan-out branches"
+    )
 
 
 def test_file_order_does_not_decide_what_waits() -> None:

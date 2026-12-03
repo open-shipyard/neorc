@@ -25,18 +25,25 @@ from neorc_core._errors import (
     NeorcError,
 )
 from neorc_core._planner import (
+    TOP_LEVEL_LIMIT,
     Action,
+    BranchLimit,
     FailRun,
     PublishTask,
     StartSubRun,
     SucceedRun,
     plan,
+    sub_run_limit,
 )
 from neorc_core._runs import Event, EventKind, Run, RunId, RunStatus
 from neorc_core.flows import FlowDefinition, Version
 from neorc_core.ports._clients import ManagerClient
 
 DEFAULT_POLL_TIMEOUT = 30.0
+
+_KEPT_LIMITS = 10_000
+"""The most branch limits of runs the scheduler keeps, the least recently used
+dropped first."""
 
 _log = logging.getLogger(__name__)
 
@@ -51,6 +58,7 @@ class Scheduler:
         self._poll_timeout = poll_timeout
         self._after = 0
         self._definitions: dict[tuple[str, Version], FlowDefinition] = {}
+        self._limits: dict[RunId, BranchLimit | None] = {}
         self._stopping = False
         self._polling: asyncio.Task[list[Event]] | None = None
 
@@ -108,7 +116,8 @@ class Scheduler:
             return
         definition = await self._definition(run)
         state = await self._client.run_state(run_id)
-        for action in plan(definition, state):
+        limit = await self._limit(run)
+        for action in plan(definition, state, limit=limit):
             try:
                 await self._apply(run, action)
             except (ManagerUnavailableError, AccessError):
@@ -116,6 +125,39 @@ class Scheduler:
             except NeorcError as exc:
                 await self._rejected(run, action, exc)
                 return
+
+    async def _limit(self, run: Run) -> BranchLimit | None:
+        """What ``run`` may plan over the lists a caller picked.
+
+        ``TOP_LEVEL_LIMIT`` for a run a caller starts. A sub-flow run's comes
+        from its parent's, the parent's definition and the widths of the
+        fan-outs around it, none of which changes once it started: it is
+        worked out once, and kept. The widths of a share come from the
+        parent's inputs, which the parent run holds: its state is never read.
+        """
+        if run.parent_id is None or run.parent_address is None:
+            return TOP_LEVEL_LIMIT
+        if run.id in self._limits:
+            # Kept as the most recently used, so the oldest dropped is idle.
+            kept = self._limits.pop(run.id)
+            self._limits[run.id] = kept
+            return kept
+        parent = await self._client.get_run(run.parent_id)
+        parent_limit = await self._limit(parent)
+        limit: BranchLimit | None = None
+        if parent_limit is not None:
+            definition = await self._definition(parent)
+            limit = sub_run_limit(
+                definition,
+                parent.inputs,
+                run.parent_address,
+                parent_limit,
+                parent_run=str(parent.id),
+            )
+        if len(self._limits) >= _KEPT_LIMITS:
+            del self._limits[next(iter(self._limits))]
+        self._limits[run.id] = limit
+        return limit
 
     async def _runs_to_advance(self, event: Event) -> list[RunId]:
         """The run an event is about, and the parent waiting on it once it finished."""

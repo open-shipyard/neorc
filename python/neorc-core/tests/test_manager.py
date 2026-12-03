@@ -17,9 +17,11 @@ from neorc_core import (
     RunStateError,
     RunStatus,
     Store,
+    StoredFlow,
 )
+from neorc_core._manager import MAX_LIST_ITEMS
 from neorc_core._values import JsonValue
-from neorc_core.flows import Address, Reference, Version, read_flow_yaml
+from neorc_core.flows import Address, Reference, Version, parse_flow, read_flow_yaml
 from neorc_core.local import MemoryStore, MemoryTaskNotifier
 
 EXAMPLES = Path(__file__).parents[3] / "examples"
@@ -146,6 +148,47 @@ async def test_the_version_rules_apply_to_uploads(flows: Manager) -> None:
         )
 
 
+def fanning_out_over_a_string(version: str = "1.0.0") -> JsonValue:
+    """A flow the upload rule for fan-outs refuses, and a store may hold."""
+    return single(
+        version=version,
+        inputs={"x": "string"},
+        steps={
+            "l": {
+                "fan_out": {"over": "inputs.x"},
+                "steps": {"work": {"handler": "tasks:work"}},
+            }
+        },
+    )
+
+
+async def test_a_new_version_may_not_fan_out_over_an_input_that_is_not_a_list(
+    flows: Manager, store: Store
+) -> None:
+    with pytest.raises(FlowDefinitionError) as caught:
+        await flows.upload_flows([single("b"), fanning_out_over_a_string()])
+
+    assert caught.value.problems == [
+        "flow 2: l.fan_out.over: inputs.x is a string, and a fan-out runs over a list"
+    ]
+    assert await store.latest_flows() == []
+
+
+async def test_a_stored_version_from_before_an_upload_rule_uploads_again_unchanged(
+    flows: Manager, store: Store
+) -> None:
+    """An identical upload is a no-op, whatever rules came since it was stored."""
+    content = fanning_out_over_a_string()
+    await store.store_flows([StoredFlow(parse_flow(content, stored=True), content)])
+
+    assert await flows.upload_flows([content, single("b")]) == [False, True]
+    assert (await store.get_flow("a")).content == content
+
+    changed = fanning_out_over_a_string("1.1.0")
+    with pytest.raises(FlowDefinitionError, match="a fan-out runs over a list"):
+        await flows.upload_flows([changed])
+
+
 # Runs.
 
 
@@ -213,6 +256,132 @@ async def test_inputs_are_checked_against_their_declared_types(
 
     with pytest.raises(InvalidValueError, match=problem):
         await flows.start_run("a", inputs)
+
+
+LISTS: dict[str, JsonValue] = {
+    "words": ["potato", "tomato"],
+    "counts": [1, 2.5, -3],
+    "orders": [{"id": 1, "lines": [{"sku": "a"}], "when": NOW}, {}],
+}
+
+
+async def test_inputs_may_be_lists_of_strings_numbers_or_dicts(
+    flows: Manager,
+) -> None:
+    typed = single(
+        inputs={
+            "words": "list[string]",
+            "counts": "list[number]",
+            "orders": "list[dict]",
+        }
+    )
+    await flows.upload_flows([typed])
+
+    run = await flows.start_run("a", LISTS)
+    empty = await flows.start_run("a", {"words": [], "counts": [], "orders": []})
+
+    assert run.inputs == LISTS
+    assert empty.inputs == {"words": [], "counts": [], "orders": []}
+
+
+@pytest.mark.parametrize(
+    ("changed", "problem"),
+    [
+        ({"words": "potato"}, r"'words' is not a list\[string\]"),
+        (
+            {"words": ["potato", 1]},
+            r"'words' is not a list\[string\]: item 1 is a number",
+        ),
+        ({"words": [None]}, r"'words' is not a list\[string\]: item 0 is null"),
+        (
+            {"counts": [1, True]},
+            r"'counts' is not a list\[number\]: item 1 is a boolean",
+        ),
+        ({"counts": ["1"]}, r"'counts' is not a list\[number\]: item 0 is a string"),
+        ({"counts": 1}, r"'counts' is not a list\[number\]"),
+        ({"orders": {"id": 1}}, r"'orders' is not a list\[dict\]"),
+        (
+            {"orders": [{"id": 1}, [1]]},
+            r"'orders' is not a list\[dict\]: item 1 is a list",
+        ),
+        ({"orders": [NOW]}, r"'orders' is not a list\[dict\]: item 0 is a datetime"),
+        ({"orders": [{"$id": 1}]}, "reserved"),
+        ({"orders": [{"when": {"$datetime": "no"}}]}, "ISO 8601"),
+        ({"words": ["x\x00"]}, "text holds NUL"),
+    ],
+    ids=[
+        "string-for-strings",
+        "number-among-strings",
+        "null-among-strings",
+        "boolean-among-numbers",
+        "text-among-numbers",
+        "number-for-numbers",
+        "dict-for-dicts",
+        "list-among-dicts",
+        "datetime-among-dicts",
+        "reserved-key",
+        "bad-datetime-in-a-dict",
+        "nul",
+    ],
+)
+async def test_list_inputs_are_checked_item_by_item(
+    flows: Manager, changed: dict[str, JsonValue], problem: str
+) -> None:
+    typed = single(
+        inputs={
+            "words": "list[string]",
+            "counts": "list[number]",
+            "orders": "list[dict]",
+        }
+    )
+    await flows.upload_flows([typed])
+
+    with pytest.raises(InvalidValueError, match=problem):
+        await flows.start_run("a", {**LISTS, **changed})
+
+
+async def test_a_refused_list_input_is_not_echoed_whole(flows: Manager) -> None:
+    typed = single(inputs={"orders": "list[dict]", "word": "string"})
+    await flows.upload_flows([typed])
+    orders: list[JsonValue] = [{"id": i, "note": "x" * 100} for i in range(1000)]
+
+    with pytest.raises(InvalidValueError) as wrong_item:
+        await flows.start_run("a", {"orders": [*orders, "late"], "word": "x"})
+    with pytest.raises(InvalidValueError) as wrong_type:
+        await flows.start_run("a", {"orders": [], "word": orders})
+
+    assert str(wrong_item.value).endswith(
+        "input 'orders' is not a list[dict]: item 1000 is a string"
+    )
+    assert "input 'word' is not a string: [" in str(wrong_type.value)
+    assert len(str(wrong_type.value)) < 400
+
+
+@pytest.mark.parametrize(
+    ("name", "item"), [("words", "w"), ("counts", 1), ("orders", {"id": 1})]
+)
+async def test_a_list_input_holds_at_most_max_list_items(
+    flows: Manager, name: str, item: JsonValue
+) -> None:
+    typed = single(
+        inputs={
+            "words": "list[string]",
+            "counts": "list[number]",
+            "orders": "list[dict]",
+        }
+    )
+    await flows.upload_flows([typed])
+    full: list[JsonValue] = [item] * MAX_LIST_ITEMS
+
+    run = await flows.start_run("a", {**LISTS, name: full})
+    with pytest.raises(InvalidValueError) as refused:
+        await flows.start_run("a", {**LISTS, name: [*full, item]})
+
+    assert run.inputs[name] == full
+    assert str(refused.value).endswith(
+        f"input {name!r} has {MAX_LIST_ITEMS + 1} items; "
+        f"a list input has at most {MAX_LIST_ITEMS}"
+    )
 
 
 async def test_cancelling_by_hand_cancels_the_whole_tree(

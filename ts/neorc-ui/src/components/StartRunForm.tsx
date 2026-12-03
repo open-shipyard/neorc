@@ -8,8 +8,101 @@ import { answered, FlowForm, formOf, type Answers } from "../forms";
 import { localToIso } from "../format";
 import { useNav } from "../router";
 
-const INPUT_TYPES = ["string", "number", "boolean", "datetime"] as const;
+const INPUT_TYPES = [
+  "string",
+  "number",
+  "boolean",
+  "datetime",
+  "list[string]",
+  "list[number]",
+  "list[dict]",
+] as const;
 type InputType = (typeof INPUT_TYPES)[number];
+
+/** For each list type, what its items are called, and an example to show. */
+const LISTS = {
+  "list[string]": { items: "strings", example: '["potato", "tomato"]' },
+  "list[number]": { items: "numbers", example: "[1, 2.5]" },
+  "list[dict]": { items: "objects", example: '[{"id": 1}]' },
+} as const;
+type ListType = keyof typeof LISTS;
+
+function isList(type: InputType): type is ListType {
+  return type in LISTS;
+}
+
+/**
+ * A list input's field as its value: a JSON list of the declared items, or
+ * `undefined` for what is not one, a blank field included.
+ */
+function listOf(type: ListType, text: string): unknown[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  // A number past JSON's range parses to Infinity, which would be sent as
+  // null. A key starting with $ is neorc's, a lone $datetime one included: the
+  // server refuses those objects, so the field does too.
+  const fits = (item: unknown): boolean =>
+    type === "list[string]"
+      ? typeof item === "string"
+      : type === "list[number]"
+        ? typeof item === "number" && Number.isFinite(item)
+        : typeof item === "object" &&
+          item !== null &&
+          !Array.isArray(item) &&
+          !Object.keys(item).some((key) => key.startsWith("$"));
+  return parsed.every(fits) ? parsed : undefined;
+}
+
+/**
+ * The index of the item of a list's JSON text holding the first number that
+ * reading the text changed, or -1: an integer past 2^53, which is rounded, or
+ * a number past JSON's range, which becomes Infinity and would be sent as
+ * null. The text must be valid JSON; strings are skipped, so a dict's string
+ * values are not mistaken for numbers, and numbers nested in an item count as
+ * that item's.
+ */
+function inexactIn(text: string): number {
+  const number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  let depth = 0;
+  let item = 0;
+  let i = 0;
+  while (i < text.length) {
+    const char = text.charAt(i);
+    if (char === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+      i++;
+    } else if (char === "[" || char === "{") {
+      depth++;
+      i++;
+    } else if (char === "]" || char === "}") {
+      depth--;
+      i++;
+    } else if (char === "," && depth === 1) {
+      item++;
+      i++;
+    } else if (char === "-" || (char >= "0" && char <= "9")) {
+      number.lastIndex = i;
+      const literal = number.exec(text)?.[0] ?? char;
+      const read = Number(literal);
+      if (
+        !Number.isFinite(read) ||
+        (/^-?\d+$/.test(literal) && BigInt(read) !== BigInt(literal))
+      ) {
+        return item;
+      }
+      i += literal.length;
+    } else {
+      i++;
+    }
+  }
+  return -1;
+}
 
 /** The inputs a flow declares, by name, as far as the page can read them. */
 export function inputsOf(content: unknown): Record<string, InputType> {
@@ -56,6 +149,32 @@ export function bodyOf(
         const iso = localToIso(value);
         if (iso === undefined) return { problem: `${name} needs a date and time` };
         body[name] = { $datetime: iso };
+        break;
+      }
+      case "list[string]":
+      case "list[number]":
+      case "list[dict]": {
+        // A blank field is a problem, not an empty list: a fan-out over a list
+        // left blank by mistake would do nothing, and say nothing.
+        if (value.trim() === "") {
+          return {
+            problem: `${name} needs a JSON list of ${LISTS[type].items}; write [] for none`,
+          };
+        }
+        const list = listOf(type, value);
+        if (list === undefined) {
+          return { problem: `${name} needs a JSON list of ${LISTS[type].items}` };
+        }
+        const inexact = type === "list[string]" ? -1 : inexactIn(value);
+        if (inexact !== -1) {
+          return {
+            problem:
+              type === "list[number]"
+                ? `${name}: item ${inexact} is too large an integer to send exactly`
+                : `${name}: a number in item ${inexact} cannot be sent exactly`,
+          };
+        }
+        body[name] = list;
         break;
       }
     }
@@ -207,6 +326,15 @@ function Field({
           <option value="false">false</option>
           <option value="true">true</option>
         </select>
+      ) : isList(type) ? (
+        <textarea
+          id={id}
+          rows={3}
+          placeholder={LISTS[type].example}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          spellCheck={false}
+        />
       ) : (
         <input
           id={id}
