@@ -13,13 +13,14 @@ import pytest
 from neorc_core import (
     FlowDefinitionError,
     HandlerError,
+    InvalidValueError,
     Queue,
     QueueKind,
     RunStatus,
     TaskStatus,
 )
 from neorc_core._runs import RunId, sub_run_id_for
-from neorc_core._values import MAX_PAYLOAD_BYTES
+from neorc_core._values import MAX_PAYLOAD_BYTES, JsonValue
 from neorc_core.flows import Address
 from neorc_core.local import DirectQueueClient, LocalCluster, run_local
 
@@ -77,6 +78,221 @@ async def test_a_run_goes_from_start_to_its_output(tmp_path: Path) -> None:
 
     assert run.status is RunStatus.SUCCEEDED
     assert run.output == "RED!"
+
+
+ORDERS = """\
+    name: orders
+    version: 1.0.0
+    inputs:
+      orders: "list[dict]"
+      rates: list[number]
+      notes: list[string]
+    output: tasks.total
+    steps:
+      pricing:
+        fan_out: {over: inputs.orders}
+        steps:
+          price:
+            handler: MODULE:price
+            params: {order: neorc.item, rates: inputs.rates}
+      total:
+        handler: MODULE:total
+        params: {prices: tasks.price, notes: inputs.notes}
+    """
+
+ORDER_HANDLERS = """\
+    def price(order, rates):
+        return sum(line["qty"] for line in order["lines"]) * rates[0]
+
+    def total(prices, notes):
+        return {"prices": prices, "total": sum(prices), "notes": notes}
+    """
+
+
+async def test_a_run_fans_out_over_a_list_input(tmp_path: Path) -> None:
+    flows_dir, _ = project(tmp_path, ORDER_HANDLERS, orders=ORDERS)
+    orders: JsonValue = [
+        {"id": 1, "lines": [{"sku": "a", "qty": 2}, {"sku": "b", "qty": 1}]},
+        {"id": 2, "lines": [{"sku": "c", "qty": 4}]},
+    ]
+
+    run = await run_local(
+        flows_dir,
+        "orders",
+        {"orders": orders, "rates": [2.5], "notes": ["rush", "gift"]},
+        timeout=TIMEOUT,
+    )
+
+    assert run.status is RunStatus.SUCCEEDED
+    assert run.output == {
+        "prices": [7.5, 10.0],
+        "total": 17.5,
+        "notes": ["rush", "gift"],
+    }
+
+
+GRID = {
+    "grid": """\
+        name: grid
+        version: 1.0.0
+        inputs:
+          a: list[number]
+          b: list[number]
+          c: list[string]
+        output: tasks.shout
+        steps:
+          rows:
+            fan_out: {over: inputs.a}
+            steps:
+              cols:
+                fan_out: {over: inputs.b}
+                steps:
+                  cells:
+                    fan_out: {over: inputs.c}
+                    steps:
+                      shout: {handler: MODULE:shout, params: {word: neorc.item}}
+        """,
+    "caller": """\
+        name: caller
+        version: 1.0.0
+        inputs:
+          a: list[number]
+          b: list[number]
+          c: list[string]
+        output: flows.call
+        steps:
+          call: {flow: grid, params: {a: inputs.a, b: inputs.b, c: inputs.c}}
+        """,
+    "maker": """\
+        name: maker
+        version: 1.0.0
+        output: flows.call
+        steps:
+          a: {handler: MODULE:rows}
+          b: {handler: MODULE:cols}
+          c: {handler: MODULE:cells}
+          call: {flow: grid, params: {a: tasks.a, b: tasks.b, c: tasks.c}}
+        """,
+    "spreader": """\
+        name: spreader
+        version: 1.0.0
+        inputs: {orders: "list[number]"}
+        output: flows.call
+        steps:
+          a: {handler: MODULE:rows}
+          b: {handler: MODULE:cols}
+          c: {handler: MODULE:cells}
+          each:
+            fan_out: {over: inputs.orders}
+            steps:
+              call: {flow: grid, params: {a: tasks.a, b: tasks.b, c: tasks.c}}
+        """,
+}
+
+SHOUT = """\
+    def shout(word):
+        return word.upper()
+
+    def rows():
+        return list(range(33))
+
+    def cols():
+        return list(range(32))
+
+    def cells():
+        return []
+    """
+
+# 33 rows and 32 columns in each: 33 * 32 = 1056 branches, past 1024, though
+# each list is well within the cap on a list input. No cell has an item, so the
+# grid publishes no task when it is allowed to run.
+PAST_THE_CAP: dict[str, JsonValue] = {
+    "a": list(range(33)),
+    "b": list(range(32)),
+    "c": [],
+}
+
+
+async def test_nested_fan_outs_over_list_inputs_within_the_cap(
+    tmp_path: Path,
+) -> None:
+    flows_dir, _ = project(tmp_path, SHOUT, **GRID)
+
+    run = await run_local(
+        flows_dir, "grid", {"a": [1, 2], "b": [1], "c": ["x"]}, timeout=TIMEOUT
+    )
+
+    assert run.status is RunStatus.SUCCEEDED
+    assert run.output == [[["X"]], [["X"]]]
+
+
+async def test_nested_fan_outs_past_the_cap_refuse_a_run_a_caller_starts(
+    tmp_path: Path,
+) -> None:
+    """The widths come from the inputs: the run is refused, not started to fail."""
+    flows_dir, _ = project(tmp_path, SHOUT, **GRID)
+
+    async with LocalCluster(code_location=tmp_path) as cluster:
+        await cluster.upload(flows_dir)
+        await cluster.start()
+        with pytest.raises(
+            InvalidValueError,
+            match="rows > cols: 33 x 32 = 1056 nested fan-out branches, "
+            "past the 1024 it may plan over its list inputs",
+        ):
+            await cluster.run("grid", PAST_THE_CAP, timeout=TIMEOUT)
+        assert await cluster.manager.list_runs() == []
+
+
+async def test_a_callers_lists_handed_to_a_sub_flow_are_held_to_the_cap(
+    tmp_path: Path,
+) -> None:
+    """The parent hands its caller's lists on unchanged: they cannot multiply."""
+    flows_dir, _ = project(tmp_path, SHOUT, **GRID)
+
+    async with LocalCluster(code_location=tmp_path) as cluster:
+        await cluster.upload(flows_dir)
+        await cluster.start()
+        run = await cluster.run("caller", PAST_THE_CAP, timeout=TIMEOUT)
+        (sub_run,) = await cluster.manager.sub_runs(run.id)
+
+    assert run.status is RunStatus.FAILED
+    assert sub_run.status is RunStatus.FAILED
+    assert sub_run.reason is not None
+    assert (
+        "past the 1024 it may plan: its share of the 1024 its parent run "
+        f"{run.id} may plan, as call"
+    ) in sub_run.reason
+
+
+async def test_a_sub_flow_run_is_not_held_to_the_cap_over_its_parents_tasks(
+    tmp_path: Path,
+) -> None:
+    """Lists its parent's tasks make are not a caller's, like a task's output."""
+    flows_dir, _ = project(tmp_path, SHOUT, **GRID)
+
+    run = await run_local(flows_dir, "maker", {}, timeout=TIMEOUT)
+
+    assert run.status is RunStatus.SUCCEEDED
+    assert run.output == [[[]] * 32] * 33
+
+
+async def test_a_sub_flow_in_a_callers_list_fan_out_is_not_held_over_task_lists(
+    tmp_path: Path,
+) -> None:
+    """In a branch of 40 orders each grid may plan 1024 // 40 = 25 branches.
+
+    Its 33 x 32 come from its parent's tasks, so they count as one branch, as
+    they would inline: every grid run succeeds.
+    """
+    flows_dir, _ = project(tmp_path, SHOUT, **GRID)
+
+    run = await run_local(
+        flows_dir, "spreader", {"orders": list(range(40))}, timeout=TIMEOUT
+    )
+
+    assert run.status is RunStatus.SUCCEEDED, run.reason
+    assert run.output == [[[[]] * 32] * 33] * 40
 
 
 async def started_chain(cluster: LocalCluster, flows_dir: Path) -> RunId:

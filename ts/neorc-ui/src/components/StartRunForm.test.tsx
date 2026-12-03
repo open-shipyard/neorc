@@ -17,6 +17,17 @@ const TYPED: Flow = {
   },
 };
 
+const LISTED: Flow = {
+  name: "listed",
+  version: "1.0.0",
+  content: {
+    name: "listed",
+    version: "1.0.0",
+    inputs: { words: "list[string]", counts: "list[number]", orders: "list[dict]" },
+    steps: { work: { handler: "tasks:work" } },
+  },
+};
+
 describe("StartRunForm", () => {
   it("starts a run with the fields' values as their declared types", async () => {
     let posted: unknown;
@@ -108,6 +119,50 @@ describe("StartRunForm", () => {
     expect(api.calls).toHaveLength(0);
   });
 
+  it("starts a run with lists written as JSON in their fields", async () => {
+    let posted: unknown;
+    mockApi({
+      "/flows/listed/runs": (_url: URL, init?: RequestInit) => {
+        posted = JSON.parse(String(init?.body));
+        return SUCCEEDED;
+      },
+    });
+
+    renderWithClient(<StartRunForm flow={LISTED} />);
+    expect(screen.getByLabelText(/words/)).toHaveAttribute(
+      "placeholder",
+      '["potato", "tomato"]',
+    );
+    fireEvent.change(screen.getByLabelText(/words/), {
+      target: { value: '["potato", "tomato"]' },
+    });
+    fireEvent.change(screen.getByLabelText(/counts/), { target: { value: "[1, 2.5]" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "orders needs a JSON list of objects; write [] for none",
+    );
+    expect(posted).toBeUndefined();
+
+    fireEvent.change(screen.getByLabelText(/orders/), { target: { value: '{"id": 1}' } });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("orders needs a JSON list of objects");
+
+    fireEvent.change(screen.getByLabelText(/orders/), {
+      target: { value: '[{"id": 1, "lines": [{"sku": "a"}]}]' },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+
+    await waitFor(() =>
+      expect(posted).toEqual({
+        inputs: {
+          words: ["potato", "tomato"],
+          counts: [1, 2.5],
+          orders: [{ id: 1, lines: [{ sku: "a" }] }],
+        },
+      }),
+    );
+  });
+
   it("takes raw JSON for what the fields cannot say", async () => {
     let posted: unknown;
     mockApi({
@@ -157,5 +212,69 @@ describe("the inputs a form builds", () => {
     });
     expect(jsonBodyOf("[]")).toEqual({ problem: "the inputs must be a JSON object" });
     expect(jsonBodyOf('{"a": 1}')).toEqual({ inputs: { a: 1 } });
+  });
+
+  it("reads each list field as a JSON list of the declared items", () => {
+    const inputs = inputsOf(LISTED.content);
+    expect(inputs).toEqual({
+      words: "list[string]",
+      counts: "list[number]",
+      orders: "list[dict]",
+    });
+    const values = { words: '["a"]', counts: " [] ", orders: '[{}, {"b": [1]}]' };
+    expect(bodyOf(inputs, values)).toEqual({
+      inputs: { words: ["a"], counts: [], orders: [{}, { b: [1] }] },
+    });
+    expect(
+      bodyOf(inputs, {
+        words: "[]",
+        counts: "[2.5, -9007199254740991, 1e20, 100000000000000000000]",
+        orders: '[{"a": {"b": 1}}, {"id": -9007199254740991, "s": "9007199254740993, 1e400"}]',
+      }),
+    ).toEqual({
+      inputs: {
+        words: [],
+        counts: [2.5, -9007199254740991, 1e20, 1e20],
+        orders: [{ a: { b: 1 } }, { id: -9007199254740991, s: "9007199254740993, 1e400" }],
+      },
+    });
+    const problems: [Record<string, string>, string][] = [
+      [{ words: "" }, "words needs a JSON list of strings; write [] for none"],
+      [{ counts: "  \n" }, "counts needs a JSON list of numbers; write [] for none"],
+      [{ orders: " " }, "orders needs a JSON list of objects; write [] for none"],
+      [{ words: '"a"' }, "words needs a JSON list of strings"],
+      [{ words: '["a", 1]' }, "words needs a JSON list of strings"],
+      [{ words: "[a]" }, "words needs a JSON list of strings"],
+      [{ counts: '["1"]' }, "counts needs a JSON list of numbers"],
+      [{ counts: "[true]" }, "counts needs a JSON list of numbers"],
+      [{ counts: "[1e400]" }, "counts needs a JSON list of numbers"],
+      [{ counts: "[-1e999]" }, "counts needs a JSON list of numbers"],
+      [
+        { counts: "[1, 2.5e3, -9007199254740993]" },
+        "counts: item 2 is too large an integer to send exactly",
+      ],
+      [{ orders: "[[1]]" }, "orders needs a JSON list of objects"],
+      [{ orders: "[null]" }, "orders needs a JSON list of objects"],
+      [{ orders: '{"id": 1}' }, "orders needs a JSON list of objects"],
+      [
+        { orders: '[{"$datetime": "2026-09-13T10:00:00Z"}]' },
+        "orders needs a JSON list of objects",
+      ],
+      [{ orders: '[{"id": 1, "$id": 2}]' }, "orders needs a JSON list of objects"],
+      [
+        { orders: '[{"id": 1}, {"note": "9007199254740993", "id": 12345678901234567890}]' },
+        "orders: a number in item 1 cannot be sent exactly",
+      ],
+      [
+        { orders: '[{"n": "a\\"b,1"}, {}, {"line": {"ids": [1, 9007199254740993]}}]' },
+        "orders: a number in item 2 cannot be sent exactly",
+      ],
+      [{ orders: '[{"amount": 1e400}]' }, "orders: a number in item 0 cannot be sent exactly"],
+      [{ orders: '[{"a": [-1e999]}]' }, "orders: a number in item 0 cannot be sent exactly"],
+    ];
+    const empty = { words: "[]", counts: "[]", orders: "[]" };
+    for (const [values, problem] of problems) {
+      expect(bodyOf(inputs, { ...empty, ...values })).toEqual({ problem });
+    }
   });
 });

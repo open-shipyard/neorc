@@ -10,6 +10,7 @@ invalid.
 
 from __future__ import annotations
 
+import reprlib
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -19,6 +20,7 @@ from typing import TypeVar
 from neorc_core import _values
 from neorc_core._errors import (
     FlowDefinitionError,
+    FlowNotFoundError,
     FlowVersionError,
     InvalidValueError,
     PermissionDeniedError,
@@ -26,6 +28,7 @@ from neorc_core._errors import (
     RunStateError,
     TaskNotFoundError,
 )
+from neorc_core._planner import branch_problem
 from neorc_core._queues import Queue, QueueKind
 from neorc_core._runs import (
     Event,
@@ -37,6 +40,7 @@ from neorc_core._runs import (
     StoredFlow,
     Task,
     TaskDelivery,
+    canonical_content,
     check_tags,
     ensure_active,
 )
@@ -58,7 +62,7 @@ from neorc_core.flows import (
     parse_flow,
     resolve,
 )
-from neorc_core.flows._validation import check_output
+from neorc_core.flows._validation import check_flow, check_output
 from neorc_core.forms import check_form_inputs, check_form_result, step_forms
 from neorc_core.ports._clients import DEFAULT_LEASE_SECONDS, check_lease_seconds
 from neorc_core.ports._store import DEFAULT_PAGE, Store
@@ -108,6 +112,10 @@ class Manager:
         caller or before it. Returns, per flow, whether a new version was
         stored; ``False`` for an identical upload.
 
+        The rules for uploads only, which ``check_flow`` leaves out for a stored
+        flow, hold for a new version. A version stored before them, uploaded
+        again unchanged, is an identical upload, as any other is.
+
         Raises ``FlowDefinitionError`` for an invalid flow or set, a task on a
         queue nobody declared, or a task with a form on a worker queue, and
         ``FlowVersionError`` for a version rule broken; either way nothing is
@@ -117,9 +125,14 @@ class Manager:
         problems: list[str] = []
         for index, content in enumerate(contents):
             try:
-                definitions.append(parse_flow(content))
+                definition = parse_flow(content, stored=True)
             except FlowDefinitionError as exc:
                 problems.extend(f"flow {index + 1}: {p}" for p in exc.problems)
+                continue
+            definitions.append(definition)
+            upload_only = check_flow(definition)
+            if upload_only and not await self._is_stored(definition, content):
+                problems.extend(f"flow {index + 1}: {p}" for p in upload_only)
         if problems:
             raise FlowDefinitionError(problems)
         # A declared queue stays declared, so this holds when the flows are
@@ -153,6 +166,18 @@ class Manager:
         )
         await self._events.notify()  # a new version cancels runs
         return stored
+
+    async def _is_stored(self, definition: FlowDefinition, content: JsonValue) -> bool:
+        """Whether ``content`` is already stored, as the version it names.
+
+        A stored version's content never changes, so this still holds when the
+        store decides the upload is identical.
+        """
+        try:
+            same = await self._store.get_flow(definition.name, definition.version)
+        except FlowNotFoundError:
+            return False
+        return canonical_content(same.content) == canonical_content(content)
 
     async def get_flow(self, name: str, version: Version | None = None) -> StoredFlow:
         """A flow version, the latest when ``version`` is ``None``."""
@@ -614,10 +639,22 @@ class Manager:
 
         A version uploaded between reading the latest and starting the run is
         not a reason to refuse: check against the new latest and start again.
+        Only a run with no parent has its list inputs held to
+        ``MAX_LIST_ITEMS``, and the fan-outs over them nested in one another to
+        ``MAX_BRANCHES``, refused here rather than failed at its first plan: a
+        sub-flow run's come from its parent's flow, and one its parent hands on
+        from a caller is that caller's list, held to it already. What a sub-flow
+        run fans out over such a list, the planner holds to its share of its
+        parent's branches.
         """
+        max_list_items = MAX_LIST_ITEMS if parent_id is None else None
         for attempt in range(_START_ATTEMPTS):
             stored = await self._store.get_flow(flow)
-            check_inputs(stored.definition, inputs)
+            check_inputs(stored.definition, inputs, max_list_items=max_list_items)
+            if parent_id is None:
+                problem = branch_problem(stored.definition, inputs)
+                if problem is not None:
+                    raise InvalidValueError(problem)
             check_form_inputs(flow, stored.content, inputs)
             try:
                 return await self._store.start_run(
@@ -697,10 +734,29 @@ def _lookup(name: str, what: str) -> None:
         raise InvalidValueError(f"{name!r} is not a {what}: letters, digits and _")
 
 
-def check_inputs(definition: FlowDefinition, inputs: Mapping[str, JsonValue]) -> None:
+# The most items a list input of a run with no parent holds, refused when the
+# run starts rather than when it reaches a fan-out over it. Such a run is also
+# refused when it starts if fan-outs over its list inputs nested in one another
+# multiply past MAX_BRANCHES, so lists of 1024 items each cannot make a million
+# branches; fan-outs side by side each take a list of 1024. A sub-flow run's
+# inputs come from its parent's flow, so they are not held to this: a parent
+# run would fail partway through for a list one of its tasks makes. One a
+# parent hands on from its caller is held to it already, and the planner holds
+# what a sub-flow run fans out over it, or plans in a branch of its parent's
+# fan-out over it, to that sub-flow instance's share of its parent's branches.
+MAX_LIST_ITEMS = 1024
+
+
+def check_inputs(
+    definition: FlowDefinition,
+    inputs: Mapping[str, JsonValue],
+    *,
+    max_list_items: int | None = MAX_LIST_ITEMS,
+) -> None:
     """Raise ``InvalidValueError`` unless ``inputs`` match the flow's declared inputs.
 
-    Inputs are in their JSON form, so a datetime is a ``$datetime`` tag.
+    Inputs are in their JSON form, so a datetime is a ``$datetime`` tag. A list
+    input holds ``max_list_items`` items at most, any number if ``None``.
     """
     problems = [
         f"missing input {name!r}" for name in definition.inputs if name not in inputs
@@ -709,8 +765,21 @@ def check_inputs(definition: FlowDefinition, inputs: Mapping[str, JsonValue]) ->
         declared = definition.inputs.get(name)
         if declared is None:
             problems.append(f"{definition.name} has no input {name!r}")
+        elif (
+            max_list_items is not None
+            and declared in _LIST_ITEMS
+            and isinstance(value, list)
+            and len(value) > max_list_items
+        ):
+            problems.append(
+                f"input {name!r} has {len(value)} items; "
+                f"a list input has at most {max_list_items}"
+            )
         elif not _is_of_type(value, declared):
-            problems.append(f"input {name!r} is not a {declared.value}: {value!r}")
+            problems.append(
+                f"input {name!r} is not a {declared.value}: "
+                + _mismatch(value, declared)
+            )
         else:
             try:  # a value of the right type may still be one no store holds
                 _values.decode(value, path=f"input {name!r}")
@@ -721,16 +790,77 @@ def check_inputs(definition: FlowDefinition, inputs: Mapping[str, JsonValue]) ->
 
 
 def _is_of_type(value: JsonValue, declared: InputType) -> bool:
+    if declared in _LIST_ITEMS:
+        return isinstance(value, list) and _first_bad_item(value, declared) is None
     if declared is InputType.STRING:
         return isinstance(value, str)
     if declared is InputType.BOOLEAN:
         return isinstance(value, bool)
     if declared is InputType.NUMBER:
-        return isinstance(value, int | float) and not isinstance(value, bool)
+        return _is_number(value)
     try:
         return isinstance(_values.decode(value), datetime)
     except InvalidValueError:
         return False
+
+
+def _first_bad_item(items: list[JsonValue], declared: InputType) -> int | None:
+    """The index of the first item a list type refuses, or ``None``."""
+    fits = _LIST_ITEMS[declared]
+    return next((i for i, item in enumerate(items) if not fits(item)), None)
+
+
+# A value echoed in a refusal, cut short: a list input can be large.
+_SHORT = reprlib.Repr()
+_SHORT.maxstring = _SHORT.maxother = 40
+_SHORT.maxlist = _SHORT.maxdict = 3
+_SHORT.maxlevel = 2
+
+
+def _mismatch(value: JsonValue, declared: InputType) -> str:
+    """Why ``value`` is not of the ``declared`` type, in a line of bounded length.
+
+    A list input can hold ``MAX_LIST_ITEMS`` items, a sub-flow run's any number,
+    and a value of another type may be a list of any length, so a value is
+    never echoed whole: a list of the wrong items names the first of them
+    instead.
+    """
+    if declared in _LIST_ITEMS and isinstance(value, list):
+        index = _first_bad_item(value, declared)
+        if index is not None:
+            return f"item {index} is {_kind(value[index])}"
+    return _SHORT.repr(value)
+
+
+def _kind(value: JsonValue) -> str:
+    """What ``value`` is, in the words of the input types."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if _is_number(value):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, list):
+        return "a list"
+    return "a dict" if _is_dict(value) else "a datetime"
+
+
+def _is_number(value: JsonValue) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _is_dict(value: JsonValue) -> bool:
+    """Whether ``value`` is a JSON object, and not a datetime's tag."""
+    return isinstance(value, dict) and set(value) != {_values.DATETIME_TAG}
+
+
+_LIST_ITEMS: dict[InputType, Callable[[JsonValue], bool]] = {
+    InputType.LIST_OF_STRINGS: lambda item: isinstance(item, str),
+    InputType.LIST_OF_NUMBERS: _is_number,
+    InputType.LIST_OF_DICTS: _is_dict,
+}
 
 
 _S = TypeVar("_S", TaskStep, SubFlowStep)
