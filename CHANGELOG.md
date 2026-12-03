@@ -12,6 +12,16 @@ one version, cut from a single tag on `main`.
 
 ### Added
 
+- `neorc-core`, `neorc-ui`: a flow's input may be a list: `list[string]`,
+  `list[number]` or `list[dict]`. A run's input of such a type is a JSON list,
+  empty or not, of 1024 items at most for a run a caller starts and of any
+  number for a sub-flow run, whose every item is of that type; a
+  `list[dict]` item is a JSON object, and not a datetime. `InputType` has `LIST_OF_STRINGS`,
+  `LIST_OF_NUMBERS` and `LIST_OF_DICTS`, and `InputType.is_list`. `parse_flow`,
+  `check_flow` and `load_flow_yaml` take `stored=True` for a flow read back
+  from a store, which leaves out the rules for uploads only; see Changed for
+  the first of them. The web UI's form to start a run takes a list input as
+  JSON in a text box.
 - `neorc-core`, `neorc`, `neorc-ui`: a run has tags, labels such as
   `project:web`. `POST /flows/{name}/runs` takes `tags` beside `inputs`, and
   `ManagerClient.start_run` and `Manager.start_run` take `tags`. A run keeps
@@ -46,6 +56,40 @@ one version, cut from a single tag on `main`.
 
 ### Changed
 
+- `neorc-core`: a run a caller starts nests 1024 branches at most over its
+  list inputs: fan-outs nested in one another, one of them over a list input,
+  multiply to 1024 at most, counting the widths of fan-outs over list inputs
+  and of ranges. Fan-outs over list inputs nested in one another cannot
+  multiply a caller's lists of 1024 items into a million branches. Fan-outs
+  side by side, one after another or in loop iterations do not add up, and a
+  fan-out over a task's output counts as one branch. These widths come from
+  the inputs, so `start_run` refuses such a run with `InvalidValueError`, a
+  400 over HTTP, before it starts. A sub-flow run is held to it over the lists
+  its parent hands it from its own caller, and over all its nestings, as in
+  that branch, when its parent calls it in a branch of a counted fan-out: each
+  sub-flow instance may nest 1024 over the product of the counted widths of
+  the fan-outs around it,
+  so handing a caller's list to a sub-flow does not multiply it either; one
+  past its share fails at its first plan, with a reason naming its parent run
+  and its share. A fan-out over a range or a task's output, with no fan-out
+  over a list input around it, is not held to it, nor are a sub-flow run's
+  lists that its parent's tasks make: flows that ran before, and runs in
+  flight when the scheduler is upgraded, are unchanged. `plan` takes a
+  `BranchLimit`, `None` for no limit, `branch_problem` tells from a run's
+  inputs whether it passes one, and `sub_run_limit` gives a sub-flow run's
+  from its parent's definition and inputs, so the scheduler never reads a
+  parent's state for it; `sub_run_counts` tells from the parent's definition
+  alone whether it has one.
+- `neorc-core`, `neorc`: an upload of a new flow version with a fan-out over
+  a flow input is refused when that input is not a list. Such a fan-out could
+  never run: a run failed when it reached it. A version stored before is still
+  read and listed, and uploading it again unchanged is a no-op, as any
+  identical upload is; a run of it still fails at the fan-out. A changed flow
+  file of that kind needs its fan-out fixed and a new version before the
+  directory it is in uploads again. `read_flows` leaves this rule to the
+  manager, which knows which versions are stored. A store outside this
+  repository must read its flows back with `parse_flow(content, stored=True)`,
+  or one such version makes it refuse to list them.
 - `neorc`, `neorc-core`, `neorc-ui`: neorc depends on oneberth-access, pinned
   by commit `07f153e` of `open-shipyard/oneberth`, in place of oneberth. This
   is a breaking change for every host and deployment.

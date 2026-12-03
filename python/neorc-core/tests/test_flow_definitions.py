@@ -24,6 +24,7 @@ from neorc_core.flows import (
     parse_flow,
     read_flow_json,
     read_flow_yaml,
+    read_flows,
     validate_flow_set,
 )
 
@@ -435,6 +436,76 @@ def test_output_must_refer_to_a_task_a_sub_flow_or_a_switch() -> None:
     assert "must refer to tasks., flows. or switches." in problems(
         flow("t: {handler: m:f}", header=header)
     )
+
+
+def test_inputs_may_be_lists_of_strings_numbers_or_dicts() -> None:
+    header = (
+        "inputs:\n  words: list[string]\n  counts: list[number]\n"
+        '  orders: "list[dict]"\n'
+    )
+    loaded = load_flow_yaml(flow("t: {handler: m:f}", header=header))
+
+    assert loaded.inputs == {
+        "words": InputType.LIST_OF_STRINGS,
+        "counts": InputType.LIST_OF_NUMBERS,
+        "orders": InputType.LIST_OF_DICTS,
+    }
+    assert all(t.is_list for t in loaded.inputs.values())
+    assert not InputType.STRING.is_list
+
+
+@pytest.mark.parametrize("declared", ["list", "list[boolean]", "list[str]", "[string]"])
+def test_other_list_types_are_refused(declared: str) -> None:
+    header = f"inputs:\n  x: {declared}\n"
+
+    assert "inputs.x: type" in problems(flow("t: {handler: m:f}", header=header))
+
+
+def test_a_fan_out_runs_over_a_list_input() -> None:
+    steps = (
+        "l:\n  fan_out: {over: inputs.orders}\n"
+        "  steps: {t: {handler: m:f, params: {order: neorc.item}}}"
+    )
+    loaded = load_flow_yaml(flow(steps, header="inputs: {orders: 'list[dict]'}\n"))
+    fan_out = loaded.step("l")
+
+    assert isinstance(fan_out, FanOutStep)
+    assert fan_out.over == Reference(Namespace.INPUTS, "orders")
+    assert (
+        "l.fan_out.over: inputs.orders is a string, and a fan-out runs over a list"
+        in problems(flow(steps, header="inputs: {orders: string}\n"))
+    )
+
+
+def test_a_stored_flow_may_fan_out_over_an_input_that_is_not_a_list() -> None:
+    """The rule came with list inputs; versions stored before it still read."""
+    content = read_flow_yaml(
+        flow(
+            "l:\n  fan_out: {over: inputs.x}\n  steps: {t: {handler: m:f}}",
+            header="inputs: {x: string}\n",
+        )
+    )
+
+    with pytest.raises(FlowDefinitionError, match="a fan-out runs over a list"):
+        parse_flow(content)
+    fan_out = parse_flow(content, stored=True).step("l")
+    assert isinstance(fan_out, FanOutStep)
+    assert fan_out.over == Reference(Namespace.INPUTS, "x")
+
+
+def test_reading_flow_files_leaves_the_upload_only_rules_to_the_manager(
+    tmp_path: Path,
+) -> None:
+    """The manager knows whether such a file is a stored version, uploaded again."""
+    text = flow(
+        "l:\n  fan_out: {over: inputs.x}\n  steps: {t: {handler: m:f}}",
+        header="inputs: {x: string}\n",
+    )
+    (tmp_path / "f.yaml").write_text(text)
+
+    with pytest.raises(FlowDefinitionError, match="a fan-out runs over a list"):
+        load_flow_yaml(text)
+    assert read_flows(tmp_path) == [read_flow_yaml(text)]
 
 
 @pytest.mark.parametrize(
